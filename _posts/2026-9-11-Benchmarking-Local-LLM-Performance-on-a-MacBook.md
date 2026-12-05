@@ -1,7 +1,7 @@
 ---
 layout: post
 title: "Benchmarking Local LLM Performance on a MacBook"
-excerpt: "Measuring how quantization, serving engine, and prefix caching affect a coding-agent workload on a 24 GB M4 Mac — TTFT, throughput, and HumanEval pass@1 across vllm-metal and Ollama."
+excerpt: "vLLM-Metal vs Ollama on a 24 GB M4, four quantizations of Qwen3-8B, and HumanEval on Qwen3.5-9B. Ollama responds faster, vLLM-Metal generates faster, AWQ is a trap on Metal, and 4-bit is not 4-bit."
 ---
 
 <style>
@@ -17,20 +17,23 @@ excerpt: "Measuring how quantization, serving engine, and prefix caching affect 
 .entry details > summary:hover { color: #000; }
 .entry .note { border-left: 3px solid #4a90d9; background: #f4f8fc; padding: 0.9em 1.1em; margin: 1.6em 0; }
 .entry .note p:last-child { margin-bottom: 0; }
+.entry .note ul { margin-bottom: 0; }
 </style>
 
-**Code:** [github.com/shalabhsingh/local-bench-mac](https://github.com/shalabhsingh/local-bench-mac) — all scripts, pinned versions and raw result JSONs referenced in this post.
+My X feed has been full of people running Qwen3.6-27B on their laptops as a replacement for Claude Code or Codex. I wanted to try it too, but with one constraint most of those posts ignore: I still need to use my laptop while the model runs. On a 24 GB M4 MacBook I don't want to give an LLM more than ~16 GB. The editor, the browser and a couple of Docker containers need the rest. If a model needs more than that, I'd rather rent a cloud box.
 
-## Overview
+The other reason was vLLM. It was built for serving on big NVIDIA machines, and it now has a [Metal plugin](https://github.com/vllm-project/vllm-metal) that runs on Macs. That puts it head to head with [Ollama](https://ollama.com/), which is what most people use locally, and I wanted to know which one to run.
 
-I've recently been curious about the advances in local model hosting, especially given recent infrastructure improvements and the proliferation of optimization libraries. Many developers want to ditch paid APIs like Claude Code or Codex in favor of running a local LLM for personal projects. Along with this, I found that vLLM — which was optimised for cloud inference — is now offering a [metal library](https://github.com/vllm-project/vllm-metal) to run models on Mac locally. This will be directly competing with [Ollama](https://ollama.com/), and I wanted to check how both of these compare.
-
-However, when looking into resources for hosting models locally, I found that most guides focus on maxing out your CPU and GPU. But I don't want to dedicate my entire laptop to running an LLM — I needed to use it alongside other applications. Ideally, the model should consume a practical amount of memory. For example, on a system with 24 GB of RAM, I wouldn't want to allocate more than 16 GB on average to LLMs; anything beyond that would be better suited for a dedicated cloud instance like an ECS.
-
-The end goal of this post is to build a benchmark utility to determine the best LLM you can run locally for your specific use case. We will experiment with different serving engines (vLLM-Metal and Ollama) and various model quantizations, finally evaluating them on the HumanEval benchmark to measure coding performance. I'll be running these tests on a 24 GB M4 MacBook, and the findings should reliably apply to other Apple Silicon configurations as well.
+So I benchmarked both engines on a 24 GB M4: four quantizations of Qwen3-8B, then Qwen3.5-9B on HumanEval to check that the fast configs aren't also the dumb ones. Everything (scripts, pinned versions, raw result JSONs) is at **[github.com/shalabhsingh/local-bench-mac](https://github.com/shalabhsingh/local-bench-mac)**, so you can run it on your own model and Mac.
 
 <div class="note" markdown="1">
-**The short version.** At the same 4-bit weight width, vLLM-Metal generates **~1.8× faster** than Ollama, Ollama starts streaming **~3.5× sooner**, and Ollama's `Q4_K_M` weights score **4.3 points higher** on HumanEval than MLX 4-bit. Quantization on Apple Silicon buys throughput as well as memory — BF16 → 4-bit is a **2.3× speedup**. AWQ, the "better" quantization algorithm everywhere else, is **3.4× slower** than plain MLX 4-bit here. The full reasoning is below; the [benchmark harness is on GitHub](https://github.com/shalabhsingh/local-bench-mac).
+**TL;DR**
+
+* Same model, same 4-bit width: vLLM-Metal generates **~1.8× faster** than Ollama (29.6 vs 16.5 tok/s). Ollama gets the first token out **~3.5× sooner** (158 vs 554 ms).
+* On Apple Silicon, quantizing makes the model faster, not just smaller. BF16 → 4-bit took Qwen3-8B from 10.8 to **25.0 tok/s**.
+* AWQ, the usual "better" 4-bit, ran at **7.4 tok/s** on Metal. That's 3.4× slower than plain MLX 4-bit, and slower than BF16.
+* **4-bit is not 4-bit.** Ollama's `Q4_K_M` scored 90.9% on HumanEval, MLX 4-bit scored 86.6%. Same model, same bit width.
+* What I run now: Qwen3.5-9B, 4-bit, on vLLM-Metal. If you don't want to read startup logs, use Ollama.
 </div>
 
 ---
@@ -51,11 +54,11 @@ The end goal of this post is to build a benchmark utility to determine the best 
 
 </div>
 
-Pin these. `vllm-metal` is young and moving fast — the v0.1 → v0.2 release notes claim **83× TTFT and 3.6× throughput** from a single attention-backend rewrite. A benchmark without a pinned version isn't a benchmark. One caveat on my own numbers: `install.sh` in the repo pins the vLLM *core* wheel at 0.27.1 but installs the plugin's latest release, so pin both if you want byte-exact reproduction.
+Pin your versions. vllm-metal is moving fast: the v0.1 → v0.2 release notes claim **83× better TTFT and 3.6× throughput** from a single attention-backend rewrite. Numbers from an unpinned setup won't mean much a month later. One caveat on mine: `install.sh` in the repo pins the vLLM core wheel at 0.27.1 but pulls the latest plugin release, so pin both if you want an exact reproduction.
 
 ### Installing vLLM-Metal
 
-The [project's own installer](https://github.com/vllm-project/vllm-metal) is a one-liner, and it's the path you should use — it resolves the core wheel, the plugin, and the prebuilt Metal kernels together:
+Use the [project's installer](https://github.com/vllm-project/vllm-metal). It gets the core wheel, the plugin and the prebuilt Metal kernels in one go:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/vllm-project/vllm-metal/main/install.sh | bash
@@ -63,11 +66,14 @@ source ~/.venv-vllm-metal/bin/activate
 vllm --version
 ```
 
-Two requirements that will bite you if you skip them. Your Python must be **native arm64 3.12** — a Rosetta/x86_64 interpreter is not supported, and the failure mode is confusing rather than explicit. And you need Xcode Command Line Tools (`xcode-select --install`), because vLLM core compiles from source via `clang++`. The Metal kernels themselves ship prebuilt, so you don't need a Metal toolchain to *run* them — but if you install the plugin from a source checkout instead of a release wheel, you must build the native artifacts yourself or the first request that touches paged attention dies with `Prebuilt native extension not found`.
+Two things will bite you if you skip them:
 
-[`install.sh`](https://github.com/shalabhsingh/local-bench-mac/blob/main/install.sh) in the benchmark repo is a version-pinned variant of the same flow, for when you want a specific core release rather than whatever is current.
+* Python has to be **native arm64 3.12**. A Rosetta/x86_64 Python isn't supported, and the error you get doesn't tell you that.
+* You need Xcode Command Line Tools (`xcode-select --install`), because vLLM core compiles from source with `clang++`.
 
-Ollama is the boring half:
+The Metal kernels ship prebuilt. If you install the plugin from a source checkout instead of a release wheel, you have to build them yourself, or the first request that hits paged attention dies with `Prebuilt native extension not found`. [`install.sh`](https://github.com/shalabhsingh/local-bench-mac/blob/main/install.sh) in my repo is the same flow with the core version pinned.
+
+Ollama is the easy part:
 
 ```bash
 brew install ollama
@@ -76,25 +82,27 @@ ollama pull qwen3:8b      # Q4_K_M, ~5 GB
 ollama pull qwen3.5:9b    # Q4_K_M, ~6.6 GB
 ```
 
-Ollama's default tag is `Q4_K_M` — 4-bit GGUF via llama.cpp — which matches the MLX 4-bit configs on bit width even though the algorithm differs. Matched memory footprint, different algorithm: exactly the comparison I want.
+Ollama's default tags are `Q4_K_M`, llama.cpp's 4-bit GGUF format. Same bit width as MLX 4-bit, different algorithm. Keep that in mind for the HumanEval section.
 
 ---
 
-## Choosing a Model
+## Picking the models
 
-**Not Qwen3.6-27B**, which was the original plan, driven mostly by an X feed full of people running it for coding. At 4-bit, 27B weights are ~16 GB. That leaves roughly 5 GB for KV cache, macOS overhead (~3–4 GB), and anything else — and at the 8K–32K context a coding agent actually uses, you run out. It works theoretically but not practically.
+The original plan was Qwen3.6-27B, because that's what everyone on X was running for coding. At 4-bit the weights alone are ~16 GB. That leaves about 5 GB for KV cache, macOS (~3–4 GB) and everything else, and at the 8K–32K context a coding agent actually uses, you run out. It loads, but you can't work with it.
 
-**Qwen3-8B (dense) as the control.** It's the model I quantize four different ways, because it's the one where the comparison is clean: vllm-metal's [support matrix](https://github.com/vllm-project/vllm-metal/blob/main/docs/supported_models.md) lists dense Qwen3 as ✅ supported with ✅ automatic prefix caching, on standard GQA paged attention. At 4-bit it's ~4.6 GB of weights, leaving ~13 GB for KV cache — so nothing about the quantization comparison is confounded by memory pressure or experimental code paths.
+So I used two models instead.
 
-**Qwen3.5-9B as the model I'd actually run.** Nobody would pick an 8B for coding today. Qwen3.5-9B is the heaviest model I can host at 4-bit (~6 GB of weights) while still keeping an editor, a browser and a few containers open — which was the whole constraint I set at the top. On Qwen's published benchmarks it sits in the Qwen3-14B class rather than the 8B class for coding, which is the premise of the choice; I measured its HumanEval score but not that generational claim, so take it as vendor-reported.
+**Qwen3-8B (dense) as the control.** This is the one I quantized four different ways. vllm-metal's [support matrix](https://github.com/vllm-project/vllm-metal/blob/main/docs/supported_models.md) lists dense Qwen3 as fully supported, including automatic prefix caching, on standard GQA paged attention. At 4-bit it's ~4.6 GB of weights, which leaves ~13 GB for KV cache. So memory pressure and experimental code paths don't muddy the quantization comparison.
 
-The catch is that Qwen3.5 is a hybrid architecture (SDPA + GDN linear attention), and the same support matrix lists it as ✅ for the model but 🔵 **experimental for automatic prefix caching**. That's a real caveat: prefix caching is the feature a coding agent leans on hardest, since it resends a long system prompt and tool schema on every turn. So I kept Qwen3-8B as the control for anything cache-related and treat the 9B's cache numbers as indicative rather than definitive.
+**Qwen3.5-9B as the one I'd actually use.** Nobody would pick an 8B for coding today. Qwen3.5-9B is the biggest model I can run at 4-bit (~6 GB of weights) and still keep my editor, browser and a few containers open. Qwen's own benchmarks put it in the Qwen3-14B class for coding rather than the 8B class. I didn't verify that (I only measured HumanEval), so treat it as vendor-reported.
+
+One catch with Qwen3.5: it's a hybrid architecture (SDPA + GDN linear attention), and the support matrix marks its prefix caching as 🔵 **experimental**. Prefix caching is exactly what a coding agent leans on, because it resends the same long system prompt and tool schema on every turn. So any conclusions about caching come from Qwen3-8B, and the 9B cache numbers are only indicative.
 
 ---
 
-## The BF16 Memory Wall
+## BF16 doesn't fit
 
-I started with unquantized BF16 weights (~16 GB) to get an honest upper bound. It refused to start:
+I started with unquantized BF16 weights (~16 GB) to get an upper bound. vLLM refused to start:
 
 ```
 ValueError: Paged attention: not enough Metal memory for KV cache.
@@ -102,42 +110,46 @@ metal_limit=19.07GB, fraction=0.92, usable_metal=17.54GB,
 model_memory=16.38GB, overhead=1.30GB, kv_budget=-0.13GB.
 ```
 
-That message is the whole constraint of this project in six numbers. macOS and my open apps had taken ~5 GB of the 24 GB unified pool, leaving 19.07 GB visible to Metal; at the default 0.92 fraction that's 17.54 GB usable; the weights alone are 16.38 GB, plus 1.30 GB of engine overhead — so the KV budget came out **negative**.
+That error is the whole problem in one line. macOS and my open apps were holding ~5 GB of the 24 GB, so Metal could see 19.07 GB. vLLM uses 92% of that by default, so 17.54 GB. The weights are 16.38 GB, engine overhead is 1.30 GB, and the KV cache budget comes out **negative**.
 
-There are only three levers, and pulling all three as hard as they go barely clears the bar: `sudo purge` with every app closed (to keep `metal_limit` at 19.07 GB), `VLLM_METAL_MEMORY_FRACTION=0.95` (+0.58 GB usable), and `--max-model-len 4096` instead of 8192, which halves engine overhead from 1.30 GB to 0.66 GB. Net result: `kv_budget=1.08GB` → **7,296 tokens of KV cache**. A system prompt plus one file read gets you there.
+There are three knobs, and I had to turn all of them as far as they go:
 
-So BF16 is a data point in this post, not a config anyone should run — the weights themselves are the problem, and that's arithmetic, not a vllm-metal limitation. The fix is quantization, and on this hardware it's a 15-second job:
+* `sudo purge` with every app closed, to keep `metal_limit` at 19.07 GB
+* `VLLM_METAL_MEMORY_FRACTION=0.95` (+0.58 GB usable)
+* `--max-model-len 4096` instead of 8192, which cuts engine overhead from 1.30 GB to 0.66 GB
+
+That gets you `kv_budget=1.08GB`, or **7,296 tokens of KV cache**. A system prompt and one file read will fill it.
+
+So BF16 is here as a data point, not something anyone should run on 24 GB. That's not vllm-metal's fault, the weights are just too big. The fix is quantization, which takes about 15 seconds:
 
 ```bash
 mlx_lm.convert --hf-path ~/models/Qwen--Qwen3-8B \
   --mlx-path ~/models/Qwen3-8B-4bit-mlx -q --q-bits 4
 ```
 
-Weights 16.38 → 4.61 GB, KV budget 1.08 → 12.81 GB. That's **86,880 cached tokens instead of 7,296** — an 11.9× increase in usable context from one flag.
+Weights go from 16.38 to 4.61 GB and the KV budget from 1.08 to 12.81 GB. That's **86,880 cached tokens instead of 7,296**, 11.9× more usable context from one flag.
 
 ---
 
-## What the Quantization Options Actually Are
+## Quantization on Metal: what works and what doesn't
 
-Three schemes matter on this hardware, and the difference between them is *what information they use to decide where the bits go*.
+Three schemes matter on this hardware. The main difference between them is what information they use to decide where the precision goes.
 
-**MLX 8-bit and 4-bit** (`mlx_lm.convert --q-bits 8|4`) are round-to-nearest group quantization. The weight matrix is split into small contiguous groups; for each group mlx-lm stores a scale and a bias in 16-bit, and each weight as an 8- or 4-bit integer offset from those. That's the entire algorithm. No calibration data, no forward passes, no error feedback — purely arithmetic, which is why it finishes in 15 seconds. Activations stay BF16 in both cases, so these are really **W8A16** and **W4A16**. The 8-bit version keeps enough precision that rounding error is nearly irrelevant; the 4-bit version is where you'd expect to start paying for it.
+**MLX 8-bit and 4-bit** (`mlx_lm.convert --q-bits 8|4`) is round-to-nearest group quantization. The weight matrix is split into small contiguous groups. Each group gets a 16-bit scale and bias, and each weight is stored as an 8- or 4-bit integer offset from those. No calibration data and no forward passes, which is why it takes 15 seconds. Activations stay in BF16, so these are really **W8A16** and **W4A16**. At 8 bits the rounding error barely matters. At 4 bits you'd expect to start paying for it.
 
-**AWQ W4A16** (activation-aware weight quantization) is the same 4-bit destination reached with more information. It pushes calibration data through the model, measures which input channels carry large activations, and applies per-channel scaling so the weights that get multiplied by big activations effectively keep more precision. It also refuses to quantize the most sensitive tensors at all, leaving them in bfloat16. Here it runs with `q_group_size=128`, `zero_point=True`, the `GEMM` kernel — and 60–90 minutes of CPU time instead of 15 seconds.
+**AWQ W4A16** (activation-aware weight quantization) ends up at the same 4 bits, but uses more information to get there. It runs calibration data through the model, finds the input channels with large activations, and scales things so the weights that get multiplied by those activations keep more precision. It also leaves the most sensitive tensors in bfloat16 entirely. I used `q_group_size=128`, `zero_point=True` and the `GEMM` kernel. It takes 60–90 minutes of CPU time instead of 15 seconds.
 
-The one-line version: **MLX asks "what's the nearest 4-bit value to this weight?" AWQ asks "which weights actually move the output, and how do I spend my bits on those?"** On CUDA, AWQ wins that argument comfortably. The interesting part of this benchmark is that on Metal it doesn't.
+Put simply, MLX rounds every weight to the nearest 4-bit value, and AWQ tries to spend its bits on the weights that actually move the output. On CUDA, AWQ is usually the better choice. On Metal it wasn't, as you'll see in the results.
 
-**Ollama's `Q4_K_M`** is the third algorithm and the cross-engine comparison point: llama.cpp's k-quant grouping, which minimizes error across groups with mixed per-group precision (the `_M` denotes the medium mix, keeping some tensors at higher bit width). Also 4-bit, also no calibration data, but a meaningfully more careful rounding scheme than MLX's.
+**Ollama's `Q4_K_M`** is the third one, and the cross-engine comparison. It's llama.cpp's k-quant format: also 4-bit, also no calibration data, but with mixed per-group precision (the `_M` is the "medium" mix, which keeps some tensors at a higher bit width) and a more careful rounding scheme than MLX's.
 
-### What doesn't work on Metal, and why
+### What doesn't work on Metal
 
-This is the section most "I ran a model locally" posts skip, and it's the one that saved me the most time. Standard CUDA quantization advice largely does not transfer.
+Most quantization advice online assumes CUDA, and a lot of it doesn't carry over. I wish I'd known this before I started.
 
-**GPTQ** isn't supported in vllm-metal at all — its inference path depends on custom CUDA dequantization kernels with no Metal equivalent in either vllm-metal or mlx-lm. GPTQ checkpoints fail to load.
-
-**W4A8 and W8A8** are CUDA-specific in practice. The "A8" half means quantizing activations to int8 at runtime, which only pays off if the hardware has integer dot-product instructions (`dp4a`, IMMA) to exploit. On Metal/MLX the activations stay BF16 regardless of what the checkpoint config claims — so you can load one of these and get W4A16 performance with a W4A8 label on it. That's worse than not running the comparison.
-
-**llm-compressor**, vLLM's official quantization toolkit, targets CUDA vLLM; most of its output formats (GPTQ, W4A8, W8A8, FP8) don't map onto the MLX backend. The exception is AWQ W4A16, which loads through mlx-lm's weight repack path.
+* **GPTQ** doesn't load in vllm-metal at all. Its inference path needs custom CUDA dequantization kernels, and there's no Metal version in vllm-metal or mlx-lm.
+* **W4A8 and W8A8** don't do what the label says. The "A8" means quantizing activations to int8 at runtime, which only helps if the hardware has integer dot-product instructions (`dp4a`, IMMA). On Metal/MLX the activations stay BF16 whatever the checkpoint config says. You load a "W4A8" model and get W4A16 performance with a misleading label on it.
+* **llm-compressor**, vLLM's official quantization toolkit, targets CUDA vLLM. Most of its output formats (GPTQ, W4A8, W8A8, FP8) don't map to the MLX backend. AWQ W4A16 is the exception, because mlx-lm can repack it.
 
 What does work:
 
@@ -145,7 +157,7 @@ What does work:
 
 | Scheme | Tool | What it does | vllm-metal |
 |--------|------|--------------|-----------|
-| BF16 | — | Full precision | ✅ (needs ~22 GB free) |
+| BF16 | none | Full precision | ✅ (needs ~22 GB free) |
 | MLX 8-bit | `mlx_lm.convert --q-bits 8` | Round-to-nearest, int8 weights, BF16 activations | ✅ |
 | MLX 4-bit | `mlx_lm.convert --q-bits 4` | Round-to-nearest, int4 weights, BF16 activations | ✅ |
 | AWQ W4A16 | AutoAWQ / llm-compressor | Calibrated int4, group size 128, BF16 activations | ✅ (via MLX repack) |
@@ -153,7 +165,7 @@ What does work:
 
 </div>
 
-So the controlled experiment is: same BF16 source weights, same serving engine, four quantization algorithms — and Ollama's `Q4_K_M` as the cross-engine leg at matched bit width. [`quantize.py`](https://github.com/shalabhsingh/local-bench-mac/blob/main/quantize.py) produces all the self-quantized checkpoints:
+So the experiment is: same BF16 source weights, same serving engine, four quantizations, plus Ollama's `Q4_K_M` at the same bit width as the cross-engine comparison. [`quantize.py`](https://github.com/shalabhsingh/local-bench-mac/blob/main/quantize.py) builds all the self-quantized checkpoints:
 
 ```bash
 python quantize.py --method mlx4   # ~15s  → ~/models/Qwen3-8B-4bit-mlx
@@ -161,22 +173,22 @@ python quantize.py --method mlx8   # ~15s  → ~/models/Qwen3-8B-8bit-mlx
 python quantize.py --method awq4   # 60–90 min, CPU
 ```
 
-There's no AWQ 8-bit to compare against — AutoAWQ's GEMM kernel is 4-bit only. That's a defensible design choice: AWQ exists to recover quality lost at 4-bit, and at 8-bit there isn't much left to recover.
+There's no AWQ 8-bit because AutoAWQ's GEMM kernel only does 4-bit. That's fair: AWQ exists to recover the quality you lose at 4 bits, and at 8 bits there isn't much left to recover.
 
 <details markdown="1">
-<summary>Getting AWQ to install on Apple Silicon (three failures deep)</summary>
+<summary>Getting AWQ to install on Apple Silicon (it took three tries)</summary>
 
-AutoAWQ was deprecated in 2025 and folded into llm-compressor. It still works; it just warns at import, and it takes three attempts to install.
+AutoAWQ was deprecated in 2025 and folded into llm-compressor. It still works, it just warns on import.
 
-**1. Build isolation can't see torch.**
+**1. Build isolation can't find torch.**
 
 ```
 ModuleNotFoundError: No module named 'torch'
 ```
 
-The build subprocess doesn't inherit the venv. Fix: `pip install autoawq --no-build-isolation`.
+The build subprocess doesn't see the venv. Fix: `pip install autoawq --no-build-isolation`.
 
-**2. It depends on `triton`, which has no Mac distribution.**
+**2. It depends on `triton`, which doesn't exist for Mac.**
 
 ```
 autoawq 0.2.9 depends on triton
@@ -184,15 +196,15 @@ triton: no matching distributions available for your environment
 ERROR: ResolutionImpossible
 ```
 
-`triton` is CUDA-only, so this dependency can never be satisfied here. `pip install autoawq --no-deps` bypasses the resolver, and the open question was whether the CPU quantization path would call into triton at runtime. It doesn't — calibration ran to completion and produced a valid checkpoint, so `--no-deps` is a real fix rather than a deferred error.
+`triton` is CUDA-only, so this can never resolve. `pip install autoawq --no-deps` skips the resolver. What I didn't know was whether the CPU quantization path would call into triton at runtime. It doesn't. Calibration ran to the end and produced a valid checkpoint, so `--no-deps` is a real fix and not an error waiting to happen later.
 
-**3. It tries to download the Pile as calibration data.**
+**3. It tries to download the Pile for calibration.**
 
 ```
 FileNotFoundError: Couldn't find 'mit-han-lab/pile-val-backup' on the Hub
 ```
 
-Fix: pass `calib_data=` directly to `model.quantize()` as a list of strings. This is a case where working around a network failure produces a *better* experiment than the default. AWQ protects the weights that light up on your calibration data, so calibrating a coding model on the Pile's generic text distribution is actively wrong. `quantize.py` uses ~16 samples of real coding-agent traffic instead — implementations, SQL with joins, React hooks, Go HTTP handlers, TypeScript generics, plus debugging and code-review system prompts.
+Fix: pass `calib_data=` to `model.quantize()` as a list of strings. Working around this actually made the experiment better. AWQ protects the weights that light up on your calibration data, so calibrating a coding model on the Pile's generic text is the wrong choice anyway. `quantize.py` uses ~16 samples of real coding-agent traffic instead: implementations, SQL with joins, React hooks, Go HTTP handlers, TypeScript generics, plus debugging and code-review system prompts.
 
 ```python
 model.quantize(tokenizer, quant_config={
@@ -201,45 +213,45 @@ model.quantize(tokenizer, quant_config={
 }, calib_data=CALIB_DATA)
 ```
 
-**One post-hoc patch.** AutoAWQ drops `rope_theta`, `rope_scaling` and `torch_dtype` from `config.json`, and mlx-lm needs them. `quantize.py` copies them back from the source config automatically.
+**One more patch after that.** AutoAWQ drops `rope_theta`, `rope_scaling` and `torch_dtype` from `config.json`, and mlx-lm needs them. `quantize.py` copies them back from the source config.
 
 </details>
 
-### AWQ 4-bit is 34% heavier than MLX 4-bit
+### AWQ 4-bit is 34% bigger than MLX 4-bit
 
-The first surprise arrived before I ran a single request. AWQ 4-bit loads at **6.18 GB**, not 4.61 GB, at the same nominal bit width. The startup log explains it in one line:
+The first surprise came before I sent a single request. AWQ 4-bit loads at **6.18 GB**, against 4.61 GB for MLX 4-bit at the same nominal bit width. The startup log says why:
 
 ```
 AWQ load: aligned 147 non-quantized floating params to mlx.core.bfloat16
 ```
 
-AWQ deliberately left 147 parameter tensors in bfloat16 — typically first and last layers plus high-sensitivity attention projections. That's the activation-aware part working as designed. The cost is memory, and it propagates straight into context: KV budget drops 12.81 → 10.48 GB, max cached tokens 86,880 → 71,088.
+AWQ left 147 parameter tensors in bfloat16, typically the first and last layers and the most sensitive attention projections. That's the activation-aware part doing its job. But it costs memory, and that comes straight out of your context: KV budget drops from 12.81 to 10.48 GB, max cached tokens from 86,880 to 71,088.
 
-It also costs stability. Every MLX config ran fine at `VLLM_METAL_MEMORY_FRACTION=0.95`; AWQ crashed mid-inference with a Metal OOM inside `mx.eval(logits_2d)`, because those bfloat16 tensors plus activation spikes push peak allocation past the `wired_limit=17.8GB` ceiling. It needs `0.90`. Worth knowing when reading the results: AWQ is being compared at a lower memory fraction because it cannot hold the same one. Worth knowing too that vllm-metal's AWQ repack path is documented as verified for Qwen2.5, Llama 3 and Mistral — Qwen3 isn't on that list, so some of what follows may be specific to this pairing.
+It was also less stable. Every MLX config ran fine at `VLLM_METAL_MEMORY_FRACTION=0.95`. AWQ crashed mid-inference with a Metal OOM inside `mx.eval(logits_2d)`, because the bfloat16 tensors plus activation spikes pushed peak allocation past the `wired_limit=17.8GB` ceiling. It needed `0.90`. So when you read the results, remember AWQ ran at a lower memory fraction because it couldn't hold the same one. Also, vllm-metal documents its AWQ repack path as verified for Qwen2.5, Llama 3 and Mistral. Qwen3 isn't on that list, so some of what follows may be specific to this combination.
 
 ---
 
-## What the Benchmark Measures
+## What I measured
 
-Three numbers, chosen because they're the three that decide whether a local coding agent feels usable. [`bench.py`](https://github.com/shalabhsingh/local-bench-mac/blob/main/bench.py) and [`compare.py`](https://github.com/shalabhsingh/local-bench-mac/blob/main/compare.py) are standard-library Python hitting the OpenAI-compatible endpoint, so there's nothing to install to reproduce any of it.
+Three numbers, because these are the ones that decide whether a local coding agent is usable. [`bench.py`](https://github.com/shalabhsingh/local-bench-mac/blob/main/bench.py) and [`compare.py`](https://github.com/shalabhsingh/local-bench-mac/blob/main/compare.py) are plain standard-library Python hitting the OpenAI-compatible endpoint, so there's nothing to install to reproduce them.
 
-**TTFT (time to first token)** — stream a chat completion, timestamp the first chunk carrying non-empty content. This determines whether inline or autocomplete-style interaction feels responsive at all.
+**TTFT (time to first token).** Stream a chat completion and timestamp the first chunk with non-empty content. This is what makes inline or autocomplete-style use feel responsive or not.
 
-**Throughput (tok/s)** — streamed content chunks over wall-clock time to the last token, concurrency 1, `max_tokens=256`. Concurrency 1–2 is the honest traffic pattern for a local agent; high-batch server throughput is a different benchmark for a different machine.
+**Throughput (tok/s).** Streamed content chunks over wall-clock time to the last token, at concurrency 1, `max_tokens=256`. One or two concurrent requests is what a local agent actually sends. High-batch server throughput is a different benchmark for a different machine.
 
-**Prefix-cache speedup** — the one to be careful about, because it's a proxy rather than a measurement. Coding agents resend a long system prompt and tool schema on every call, so KV reuse on that prefix is where latency wins should come from. Neither engine exposes a hit rate over the API, so I measure it indirectly: send a ~500-token coding-agent system prompt, send it again, report `first_TTFT / second_TTFT`. Above 1.0 means the second call was faster.
+**Prefix-cache speedup.** Coding agents resend a long system prompt and tool schema on every call, so reusing the KV cache for that prefix is where latency wins should come from. Neither engine exposes a cache hit rate over the API, so I measure it indirectly: send a ~500-token coding-agent system prompt, send it again, and report `first_TTFT / second_TTFT`. Above 1.0 means the second call was faster.
 
 ```python
 SYSTEM_PROMPT = """You are an expert software engineer assistant...
 Tool: read_file / write_file / bash / search_code
   <full parameter schemas>
-"""  # ~500 tokens, resent on every call — this is the prefix under test
+"""  # ~500 tokens, resent on every call; this is the prefix under test
 ```
 
-Two caveats on that column. It's a TTFT ratio, so anything that moves TTFT moves it. And the two scripts differ: `bench.py` (all Qwen3-8B rows) pairs the same system prompt with a *different* user question each time, so after the first pair both calls are partial cache hits and the ratio partly reflects prompt-length variation. `compare.py` (Qwen3.5-9B rows) sends a genuinely identical prompt twice, which is the cleaner design. **Compare cache numbers within a model, not across those two groups.**
+Be careful with that cache number, because it's a proxy and not a direct measurement. It's a TTFT ratio, so anything that moves TTFT moves it. And the two scripts measure it differently. `bench.py` (all the Qwen3-8B rows) pairs the same system prompt with a *different* user question each time, so after the first pair both calls are partial cache hits and the ratio partly reflects differences in prompt length. `compare.py` (the Qwen3.5-9B rows) sends exactly the same prompt twice, which is the cleaner test. **Compare cache numbers within a model, not across the two groups.**
 
 ```bash
-# single vllm config — memory figures come from the serve log
+# single vllm config; memory figures come from the serve log
 python bench.py --config "4bit-MLX" --runs 5 \
   --model-memory-gb 4.61 --kv-budget-gb 12.81 --max-tokens-cached 86880
 
@@ -248,13 +260,13 @@ python compare.py --engine vllm   --model /path/to/model --config "qwen3.5-9b-vl
 python compare.py --engine ollama --model qwen3.5:9b     --config "qwen3.5-9b-ollama"
 ```
 
-Memory is passed in from the serve log rather than sampled, deliberately: `model_memory`, `kv_budget` and `max_tokens_cached` are what vLLM actually decided to allocate, which is far more meaningful than process RSS on a unified-memory system where "GPU memory" versus "process memory" is mostly fictional. Every [results JSON](https://github.com/shalabhsingh/local-bench-mac/tree/main/results) carries them alongside the timings and the engine version.
+Memory numbers come from the serve log on purpose: `model_memory`, `kv_budget` and `max_tokens_cached` are what vLLM actually allocated. On unified memory, process RSS doesn't tell you much, since the split between "GPU memory" and "process memory" is mostly fictional. Every [results JSON](https://github.com/shalabhsingh/local-bench-mac/tree/main/results) stores these next to the timings and the engine version.
 
 ---
 
 ## Results
 
-### Memory, per config
+### Memory
 
 <div class="tbl" markdown="1">
 
@@ -264,47 +276,57 @@ Memory is passed in from the serve log rather than sampled, deliberately: `model
 | Qwen3-8B | MLX 8-bit | 8.70 GB | 8.71 GB | 59,072 |
 | Qwen3-8B | MLX 4-bit | 4.61 GB | 12.81 GB | 86,880 |
 | Qwen3-8B | AWQ 4-bit | 6.18 GB | 10.48 GB | 71,088 |
-| Qwen3.5-9B | MLX 4-bit | ~5.95 GB | — | — |
+| Qwen3.5-9B | MLX 4-bit | ~5.95 GB | - | - |
 
 </div>
 
 ### Speed and quality
 
-All runs: M4 24 GB, prefix caching enabled, concurrency 1. TTFT and throughput are medians over five timed runs; where the first request against a freshly started vLLM server carried multi-second engine warm-up, it's dropped as an outlier. Per-run timings for every config are in the [results JSONs](https://github.com/shalabhsingh/local-bench-mac/tree/main/results) if you want to check my medians.
+All runs: M4 24 GB, prefix caching on, concurrency 1. TTFT and throughput are medians over five timed runs. When the first request to a freshly started vLLM server carried several seconds of engine warm-up, I dropped it as an outlier. Per-run timings for every config are in the [results JSONs](https://github.com/shalabhsingh/local-bench-mac/tree/main/results) if you want to check my medians.
 
 <div class="tbl" markdown="1">
 
 | Model | Engine | Quant | TTFT | tok/s | Cache | HumanEval | HumanEval+ |
 |-------|--------|-------|------|-------|-------|-----------|------------|
-| Qwen3-8B | vLLM | BF16 | 349 ms | 10.8 | 1.43× | — | — |
-| Qwen3-8B | vLLM | MLX 8-bit | 390 ms | 17.8 | 1.12× | — | — |
-| Qwen3-8B | vLLM | MLX 4-bit | 348 ms | 25.0 | 0.80× | — | — |
-| Qwen3-8B | vLLM | AWQ 4-bit | 463 ms | 7.4 | 0.79× | — | — |
-| Qwen3-8B | Ollama | `Q4_K_M` | **95 ms** | 21.3 | 0.67× | — | — |
+| Qwen3-8B | vLLM | BF16 | 349 ms | 10.8 | 1.43× | - | - |
+| Qwen3-8B | vLLM | MLX 8-bit | 390 ms | 17.8 | 1.12× | - | - |
+| Qwen3-8B | vLLM | MLX 4-bit | 348 ms | 25.0 | 0.80× | - | - |
+| Qwen3-8B | vLLM | AWQ 4-bit | 463 ms | 7.4 | 0.79× | - | - |
+| Qwen3-8B | Ollama | `Q4_K_M` | **95 ms** | 21.3 | 0.67× | - | - |
 | Qwen3.5-9B | Ollama | `Q4_K_M` | 158 ms | 16.5 | 1.31× | **90.9%** | **87.2%** |
 | Qwen3.5-9B | vLLM | MLX 4-bit | 554 ms | **29.6** | 1.53× | 86.6% | 82.3% |
 
 </div>
 
-**Quantization buys throughput, not just memory.** BF16 → 8-bit → 4-bit runs 10.8 → 17.8 → 25.0 tok/s, a clean 2.3× top to bottom. That isn't an implementation accident: single-stream decoding on Apple Silicon is memory-bandwidth-bound, and every token requires streaming the full weight set through the memory system. Quarter the weights, roughly double the tokens. Quantizing is the highest-leverage thing you can do on this hardware, and it improves memory *and* speed simultaneously — unusual enough to be worth saying out loud.
+### Quantization makes it faster, not just smaller
 
-**AWQ is the wrong tool here, and it isn't close.** 7.4 tok/s — 3.4× *slower* than MLX 4-bit at the same bit width, and slower than BF16. Two mechanisms. Those 147 bfloat16 tensors don't participate in the fast int4 matmul path, so the Metal kernel eats a mixed-precision dispatch every forward pass. And AWQ's group layout (128-element groups, interleaved zero-points) was designed for CUDA integer dot-product; mlx-lm's repack makes it *load*, not makes it *native* to MLX's contiguous-block memory model. This is a format/hardware mismatch, not a quality-for-speed trade — which means the usual "AWQ is the better algorithm" advice simply doesn't apply on Metal, however true it is on an A100.
+BF16 → 8-bit → 4-bit runs at 10.8 → 17.8 → 25.0 tok/s, 2.3× from top to bottom. That makes sense once you remember that single-stream decoding on Apple Silicon is memory-bandwidth bound: every token needs the full set of weights streamed through memory. Cut the weights to a quarter and you roughly double the tokens per second. On this hardware quantization is the biggest lever you have, and it saves memory and adds speed at the same time.
 
-**Throughput: vLLM wins, decisively.** Same Qwen3.5-9B, same 4-bit width: 29.6 vs 16.5 tok/s, nearly 1.8×. At Qwen3-8B the gap narrows to 25.0 vs 21.3, so it isn't constant, but the direction held in every pairing. The MLX backend is doing genuinely hardware-tuned matmuls; llama.cpp's Metal backend isn't as far along.
+### AWQ is the wrong choice on Metal
 
-**TTFT: Ollama wins, decisively.** 95 ms vs 348 ms on Qwen3-8B; 158 ms vs 554 ms on Qwen3.5-9B. That's request-path overhead rather than compute — vLLM's TTFT is dominated by KV allocation and chunked-prefill scheduling (`max_num_batched_tokens=2048`), machinery built to keep latency bounded under batching that you pay for and don't use at concurrency 1.
+7.4 tok/s. That's 3.4× *slower* than MLX 4-bit at the same bit width, and slower than BF16. As far as I can tell there are two reasons. First, those 147 bfloat16 tensors don't go through the fast int4 matmul path, so every forward pass has to deal with mixed precision. Second, AWQ's group layout (128-element groups, interleaved zero-points) was designed around CUDA integer dot-products. mlx-lm's repack lets it *load*, but it doesn't make it native to MLX's contiguous-block layout. So you're not trading speed for quality here, the format just doesn't fit the hardware. "Use AWQ, it's the better algorithm" is good advice on an A100 and bad advice on a Mac.
 
-**The prefix cache is real but modest at concurrency 1.** BF16's 1.43× is the cleanest signal in the set (per-pair ratios 1.37–1.46, tight enough to trust), and Qwen3.5-9B on vLLM shows 1.53× under the stricter identical-prompt test. Ollama is inconsistent: 1.31× on the 9B but 0.67× on Qwen3-8B, where resending the prompt actively *hurt* latency. The sub-1.0 numbers in the MLX 4-bit and AWQ rows are mostly the methodology artifact flagged above rather than a broken cache — which is precisely why I'd rather say so than sell a clean-looking finding. Honest summary: at single-user concurrency, prefix caching is worth ~1.3–1.5× on TTFT when it works, and it is not the dominant term.
+### vLLM generates faster
+
+Same Qwen3.5-9B, same 4-bit width: 29.6 vs 16.5 tok/s, almost 1.8×. On Qwen3-8B the gap is smaller (25.0 vs 21.3), but vLLM was ahead in every pairing. The MLX backend's matmuls are well tuned for this hardware, and llama.cpp's Metal backend isn't there yet.
+
+### Ollama responds faster
+
+95 ms vs 348 ms on Qwen3-8B, 158 ms vs 554 ms on Qwen3.5-9B. This is overhead in the request path, not compute. vLLM's TTFT is mostly KV allocation and chunked-prefill scheduling (`max_num_batched_tokens=2048`). That machinery exists to keep latency bounded when you're batching lots of requests. At concurrency 1 you pay for it and get nothing back.
+
+### Prefix caching helps, but not much at concurrency 1
+
+BF16's 1.43× is the cleanest number in the set (per-pair ratios between 1.37 and 1.46, tight enough to trust). Qwen3.5-9B on vLLM shows 1.53× on the stricter identical-prompt test. Ollama is inconsistent: 1.31× on the 9B but 0.67× on Qwen3-8B, where resending the prompt made it *slower*. The sub-1.0 numbers in the MLX 4-bit and AWQ rows are mostly the methodology issue I described above, not a broken cache. For a single user, prefix caching gives you about 1.3–1.5× on TTFT when it works, and it's not what decides which engine to use.
 
 ---
 
-## Quality: HumanEval via evalplus
+## Quality: HumanEval
 
-Throughput is half the question. The premise of 4-bit is that you're trading accuracy for memory, and if you don't measure the accuracy side you're just admiring a fast wrong answer.
+Speed is only half of it. The whole point of 4-bit is trading some accuracy for memory, and if you don't measure the accuracy you're just admiring fast wrong answers.
 
-Don't write your own harness for this. Mine scored Qwen3.5-9B at 20%, and four of five failures were `IndentationError` — the model was emitting a correct function body that my code spliced onto the prompt's signature at the wrong indent level. I was measuring my own string handling. The tell is exactly that: syntax errors rather than assertion failures. [`eval_quality.py`](https://github.com/shalabhsingh/local-bench-mac/blob/main/eval_quality.py) is still in the repo as a reference, but use evalplus instead.
+First, a mistake I made. I wrote my own HumanEval harness and it scored Qwen3.5-9B at 20%. Four out of five failures were `IndentationError`. The model was writing a correct function body, and my code was gluing it onto the prompt's signature at the wrong indent level. I was benchmarking my own string handling. If your failures are syntax errors and not assertion failures, check your harness before you blame the model. [`eval_quality.py`](https://github.com/shalabhsingh/local-bench-mac/blob/main/eval_quality.py) is still in the repo for reference, but use evalplus.
 
-[evalplus](https://github.com/evalplus/evalplus) is the reference implementation for HumanEval and its extended HumanEval+ suite — roughly 80× more test cases, which catches solutions that pass the original tests by coincidence. It talks to anything with an OpenAI-compatible endpoint, which is both engines here.
+[evalplus](https://github.com/evalplus/evalplus) is the reference implementation for HumanEval and HumanEval+. HumanEval+ has about 80× more test cases, which catches solutions that pass the original tests by luck. It works with any OpenAI-compatible endpoint, so it covers both engines.
 
 ```bash
 python -m evalplus.evaluate --model "/path/to/model" --dataset humaneval \
@@ -312,18 +334,18 @@ python -m evalplus.evaluate --model "/path/to/model" --dataset humaneval \
 ```
 
 <details markdown="1">
-<summary>Three evalplus setup fixes you'll need on macOS (not yet scripted)</summary>
+<summary>Three evalplus fixes you'll need on macOS (not scripted yet)</summary>
 
-**The dataset download fails on a restricted network.** `huggingface.co` was blocked for me, `datasets-server.huggingface.co` returned 422, and GitHub's release CDN (`objects.githubusercontent.com`) returned 502. Fetch `HumanEvalPlus.jsonl.gz` out of band and place it by hand:
+**The dataset download fails on a restricted network.** `huggingface.co` was blocked for me, `datasets-server.huggingface.co` returned 422, and GitHub's release CDN (`objects.githubusercontent.com`) returned 502. Get `HumanEvalPlus.jsonl.gz` some other way and put it in place by hand:
 
 ```bash
 mkdir -p ~/Library/Caches/evalplus
 gunzip -c HumanEvalPlus.jsonl.gz > ~/Library/Caches/evalplus/HumanEvalPlus-v0.1.10.jsonl
 ```
 
-**The sandbox breaks on macOS.** `reliability_guard` calls `resource.setrlimit(RLIMIT_AS, ...)`, which raises `ValueError: current limit exceeds maximum limit` on Darwin. Wrap those calls in `try/except` in `evalplus/eval/utils.py`; the memory sandbox is advisory on macOS anyway.
+**The sandbox breaks on macOS.** `reliability_guard` calls `resource.setrlimit(RLIMIT_AS, ...)`, which raises `ValueError: current limit exceeds maximum limit` on Darwin. Wrap those calls in `try/except` in `evalplus/eval/utils.py`. The memory sandbox is only advisory on macOS anyway.
 
-**The default token budget silently halves your score.** evalplus defaults to `max_new_tokens=768`, which is not enough for a thinking-mode model — reasoning tokens eat the budget and completions get truncated mid-function. Patch `evalplus/provider/base.py` to 2048 before running.
+**The default token budget quietly halves your score.** evalplus defaults to `max_new_tokens=768`, which isn't enough for a thinking-mode model. Reasoning tokens eat the budget and completions get cut off mid-function. Patch `evalplus/provider/base.py` to 2048 before running.
 
 </details>
 
@@ -338,74 +360,77 @@ gunzip -c HumanEvalPlus.jsonl.gz > ~/Library/Caches/evalplus/HumanEvalPlus-v0.1.
 
 </div>
 
-This is the finding I didn't expect, and it complicates everything above: **4-bit is not 4-bit.** Same model, same nominal bit width, 4.3 points apart on base tests and 4.9 on HumanEval+ — seven problems that one quantization solves and the other doesn't. The mechanism is the algorithm. `Q4_K_M`'s k-quant grouping minimizes error across groups with mixed per-group precision; MLX rounds each group independently with no error feedback. That 15-second conversion isn't free after all — it costs about 4 points of HumanEval.
+I didn't expect this one, and it complicates the speed results: **4-bit is not 4-bit.** Same model, same nominal bit width, 4.3 points apart on HumanEval and 4.9 on HumanEval+. That's seven problems one quantization solves and the other doesn't. The difference is the algorithm. `Q4_K_M` uses mixed per-group precision to keep error down across groups, while MLX rounds each group on its own with no error feedback. So the 15-second MLX conversion isn't free after all. It costs you about 4 points of HumanEval.
 
-Worth noting what *isn't* alarming: the HumanEval → HumanEval+ drop is only 3.7–4.3 pp for both engines, against a more typical 10–15 pp. Models that pass the base tests by pattern-matching fall much harder on the extended suite. These solutions are mostly actually correct.
-
----
-
-## Conclusion: Which Engine Should You Use?
-
-The raw numbers split cleanly — Ollama owns latency, vLLM-Metal owns throughput — so the answer depends on what a local LLM workload actually looks like. In my experience it's **one to five concurrent sessions doing medium-complexity work**: a few agent turns, a few hundred to a few thousand output tokens each, occasionally two things at once. In that regime **throughput is the metric that matters**. A 500-token completion takes ~17 s on vLLM-Metal against ~31 s on Ollama; the 400 ms of extra TTFT disappears into that. Ollama's latency advantage only really pays off for 20–30 token inline suggestions, and that's not where most of the time goes.
-
-So on the numbers, vLLM-Metal is the better engine for this workload. **But the numbers aren't the whole cost.** Getting vLLM-Metal to a working config took real input from me: reasoning about `metal_limit` versus memory fraction versus context length to find a KV budget that fits, discovering that AWQ needs 0.90 where MLX tolerates 0.95, patching a missing `chat_template` out of a sibling tokenizer config, working around a CDN that corrupts shards. None of that is hard, but all of it assumes you know what a KV cache is and are willing to read a startup log. Ollama is `ollama pull` and it works.
-
-There's a second, narrower cost: model coverage. Ollama serves essentially anything with a GGUF build. vllm-metal's [support matrix](https://github.com/vllm-project/vllm-metal/blob/main/docs/supported_models.md) is a specific list, and features vary within it — as we saw, Qwen3.5 is supported but its prefix caching is still experimental. That list is growing fast, but on any given day your preferred model might not be on it, or might be on it with the one feature you care about marked 🔵.
-
-The honest recommendation, then, is a trade-off rather than a winner. **If you're technically comfortable and your model is on the supported list, use vLLM-Metal** — you get ~1.8× the throughput, a prefix cache designed for exactly the system-prompt-resending pattern coding agents have, and headroom to grow into. **If you want a local model to just work, use Ollama** — you give up throughput and get back setup time, broader model coverage, much better idle latency, and, as it happens, better 4-bit weights.
-
-For my own daily driver: **Qwen3.5-9B at 4-bit on vLLM-Metal**, `--max-model-len 32768`, ~6 GB of weights, editor and browser still open. Skip AWQ on Metal entirely, skip BF16 at this memory size, and skip MLX 8-bit unless you have a specific reason — it costs 4 GB of weights and 7 tok/s against 4-bit, and I have no quality measurement showing it buys anything back.
+The good news is in the other column. The HumanEval → HumanEval+ drop is only 3.7–4.3 points for both engines, where 10–15 is more typical. Models that pass the base tests by pattern-matching fall much harder on the extended suite, so these solutions are mostly correct, not lucky.
 
 ---
 
-## Going Further
+## So which engine should you use?
 
-This post stops at the serving layer: one model, one engine, an OpenAI-compatible endpoint. Getting an actual Claude-Code-like experience on top — tool calling, file edits, a multi-turn agent loop — is a layer above, and harnesses like DeepSeek's agent harness (and similar open tool-calling scaffolds) will drive a local endpoint that way. That's genuinely worth building on these numbers, but it's beyond the scope of this work; what I set out to establish here is which endpoint you'd want underneath it.
+Ollama wins on latency and vLLM-Metal wins on throughput, so it depends on how you actually use a local model. For me that's one to five sessions doing medium-sized tasks: a few agent turns, a few hundred to a few thousand output tokens each, sometimes two things at once. In that setting throughput is what you feel. A 500-token completion takes ~17 s on vLLM-Metal and ~30 s on Ollama, and the extra 400 ms of TTFT gets lost in that. Ollama's latency advantage only really pays off for short 20–30 token inline suggestions, and that's not where most of my time goes.
+
+So on the numbers, vLLM-Metal is the better engine for this workload. But getting it to a working config took real effort: working out `metal_limit` vs memory fraction vs context length to find a KV budget that fit, finding out AWQ needs 0.90 where MLX is fine at 0.95, copying a missing `chat_template` over from a sibling tokenizer config, and working around a CDN that kept truncating shards. None of it is hard, but all of it assumes you know what a KV cache is and don't mind reading a startup log. With Ollama you run `ollama pull` and it works.
+
+Model coverage is the other cost. Ollama runs pretty much anything that has a GGUF build. vllm-metal has a specific [support matrix](https://github.com/vllm-project/vllm-metal/blob/main/docs/supported_models.md), and features vary within it (Qwen3.5's prefix caching is still experimental). The list is growing fast, but on any given day the model you want might not be on it, or might have the one feature you care about marked 🔵.
+
+So there isn't one winner:
+
+* **If you're comfortable with the setup and your model is on the supported list, use vLLM-Metal.** You get ~1.8× the throughput, a prefix cache built for the way coding agents resend the same system prompt, and room to grow.
+* **If you just want a local model that works, use Ollama.** You give up throughput and get back setup time, wider model coverage, much better TTFT and, as it turns out, better 4-bit weights.
+
+What I run day to day: **Qwen3.5-9B at 4-bit on vLLM-Metal**, `--max-model-len 32768`, ~6 GB of weights, with the editor and browser still open. Skip AWQ on Metal, skip BF16 at this memory size, and skip MLX 8-bit unless you have a specific reason. Compared to 4-bit it costs 4 GB more of weights and 7 tok/s, and I don't have a quality measurement showing it buys anything back.
 
 ---
 
-## Reproducing This — On Your Own Model and Mac
+## What this doesn't cover
 
-The benchmark isn't specific to Qwen or to a 24 GB M4. Here's how to point it at your own model on your own hardware, in the order I'd do it.
+This post stops at the serving layer: one model, one engine, an OpenAI-compatible endpoint. Getting something that feels like Claude Code on top of it (tool calling, file edits, a multi-turn agent loop) is the next layer up, and harnesses like DeepSeek's agent harness and other open tool-calling scaffolds can drive a local endpoint that way. That's worth building on top of these numbers, but it's out of scope here. What I wanted to figure out was which endpoint to put underneath.
 
-**1. Check your model is supported, and how.** Look it up in [`docs/supported_models.md`](https://github.com/vllm-project/vllm-metal/blob/main/docs/supported_models.md). You want ✅ in both the support and the *Automatic Prefix Cache* column — a 🔵 in the cache column means your cache numbers are indicative, not conclusive, which is exactly the caveat I carry for Qwen3.5-9B above.
+---
 
-**2. Do the memory arithmetic before you download anything.** Two estimates decide whether a config is viable:
+## Run it on your own model and Mac
+
+Nothing here is specific to Qwen or to a 24 GB M4. This is the order I'd go in.
+
+**1. Check whether your model is supported, and how.** Look it up in [`docs/supported_models.md`](https://github.com/vllm-project/vllm-metal/blob/main/docs/supported_models.md). You want ✅ in both the support column and the *Automatic Prefix Cache* column. A 🔵 in the cache column means your cache numbers are indicative at best, which is the same caveat I have for Qwen3.5-9B.
+
+**2. Do the memory math before you download anything.** Two estimates tell you whether a config can work:
 
 ```
 weights    ≈ params × bits/8          # 8B at 4-bit ≈ 4.5 GB; at 8-bit ≈ 8.7 GB
 kv_budget  ≈ metal_limit × fraction − weights − overhead
 ```
 
-`metal_limit` is roughly your total RAM minus what macOS and your apps are holding (~5 GB for me with a normal working set). `overhead` ran 0.66–1.45 GB across my configs, scaling with `--max-model-len`. Then convert the budget into context, which is exact and worth computing yourself:
+`metal_limit` is roughly your total RAM minus what macOS and your apps are holding (~5 GB for me with a normal set of apps open). `overhead` was 0.66–1.45 GB across my configs and grows with `--max-model-len`. Then convert the budget into tokens. This part is exact, so it's worth doing yourself:
 
 ```
 bytes per token = 2 (K and V) × layers × kv_heads × head_dim × 2 bytes
 ```
 
-For Qwen3-8B that's 2 × 36 × 8 × 128 × 2 = **147,456 bytes ≈ 144 KiB per token**, so a 12.81 GB budget is 86,880 tokens — matching the serve log exactly. Note this is independent of weight quantization: the KV cache stays 16-bit however hard you squeeze the weights. If your target context needs more than the budget you computed, quantize harder or shrink `--max-model-len` *before* you spend an hour downloading.
+For Qwen3-8B that's 2 × 36 × 8 × 128 × 2 = **147,456 bytes ≈ 144 KiB per token**, so a 12.81 GB budget is 86,880 tokens, which matches the serve log exactly. Note that this doesn't depend on weight quantization. The KV cache stays 16-bit however much you squeeze the weights. If the context you need is bigger than your budget, quantize harder or lower `--max-model-len` *before* you spend an hour downloading.
 
-**3. Get the weights.** [`download_model.py`](https://github.com/shalabhsingh/local-bench-mac/blob/main/download_model.py) pulls from ModelScope (useful when `huggingface.co` is blocked), with a browser User-Agent, parallel shards, resume, and retry-on-disconnect — that CDN drops connections mid-transfer routinely.
+**3. Get the weights.** [`download_model.py`](https://github.com/shalabhsingh/local-bench-mac/blob/main/download_model.py) pulls from ModelScope (useful when `huggingface.co` is blocked) with a browser User-Agent, parallel shards, resume, and retry on disconnect. That CDN drops connections mid-transfer all the time.
 
 <details markdown="1">
-<summary>Two model-side traps worth knowing before you debug them</summary>
+<summary>Two model-side traps to know about before you debug them</summary>
 
-**A truncated shard looks like a loader bug.** If you see this, don't debug the loader — delete that shard and re-download it:
+**A truncated shard looks like a loader bug.** If you see this, don't debug the loader. Delete that shard and download it again:
 
 ```
 RuntimeError: [load_safetensors] Tensor '...embed_tokens.biases'
 invalid data offsets (5016729984, 5048514944) exceeding the size of the file.
 ```
 
-`download_model.py` retries and resumes, but it decides whether a file is complete by comparing against a `HEAD` request — and when those `HEAD` requests also get dropped, it falls back to "exists, size unknown — assuming complete" and happily keeps a truncated file. If a shard fails to load, delete it and rerun.
+`download_model.py` retries and resumes, but it checks whether a file is complete by comparing it against a `HEAD` request. When those `HEAD` requests also get dropped, it falls back to "exists, size unknown, assuming complete" and keeps a truncated file. If a shard fails to load, delete it and rerun.
 
-**A missing `chat_template` returns HTTP 400, not a clear error.** Some community MLX uploads omit the field entirely, and you get:
+**A missing `chat_template` gives you an HTTP 400, not a clear error.** Some community MLX uploads leave the field out entirely, and you get:
 
 ```
 "As of transformers v4.44, default chat template is no longer allowed"
 ```
 
-Patch it across from a model in the same tokenizer family:
+Copy it over from a model in the same tokenizer family:
 
 ```python
 dst['chat_template'] = src['chat_template']  # e.g. from Qwen--Qwen3-8B/tokenizer_config.json
@@ -413,16 +438,16 @@ dst['chat_template'] = src['chat_template']  # e.g. from Qwen--Qwen3-8B/tokenize
 
 </details>
 
-**4. Quantize from one source checkpoint.** If you're comparing algorithms, they all have to start from the same weights or you're not measuring the algorithm. `python quantize.py --method mlx4|mlx8|awq4`.
+**4. Quantize from one source checkpoint.** If you're comparing algorithms, they all have to start from the same weights, otherwise you're not measuring the algorithm. `python quantize.py --method mlx4|mlx8|awq4`.
 
-**5. Serve, and read the startup log.** The `Paged attention memory breakdown` line tells you whether your arithmetic from step 2 was right, and gives you the three numbers to pass into the benchmark:
+**5. Serve, and read the startup log.** The `Paged attention memory breakdown` line tells you whether your math in step 2 was right, and gives you the three numbers to pass to the benchmark:
 
 ```bash
 VLLM_METAL_MEMORY_FRACTION=0.95 vllm serve ~/models/<your-model> \
   --max-model-len 32768 --enable-prefix-caching
 ```
 
-**6. Benchmark, then measure quality.** Edit `CODING_QUESTIONS` and `SYSTEM_PROMPT` in `bench.py` to look like your actual workload — the prefix-cache result in particular is only meaningful if the system prompt is the length yours really is.
+**6. Benchmark, then measure quality.** Edit `CODING_QUESTIONS` and `SYSTEM_PROMPT` in `bench.py` so they look like your actual workload. The prefix-cache result in particular only means something if the system prompt is as long as yours really is.
 
 ```bash
 python bench.py --config "<label>" --runs 5 \
@@ -432,10 +457,10 @@ python -m evalplus.evaluate --model "<tag>" --dataset humaneval \
   --backend openai --base-url http://localhost:11434/v1 --greedy
 ```
 
-Every run writes a JSON to `results/` carrying the engine version, model path, memory breakdown and every individual timing rather than just the median — so when a future vllm-metal release moves these numbers, it'll be obvious which part moved. Given how fast this stack is turning over, I'd expect that within a couple of releases.
+Every run writes a JSON to `results/` with the engine version, model path, memory breakdown and every individual timing, not just the median. Given how fast this stack is changing, I expect a vllm-metal release in the next few months to move these numbers, and when it does you'll be able to see exactly which part moved.
 
 Full setup instructions, script reference and raw data: **[github.com/shalabhsingh/local-bench-mac](https://github.com/shalabhsingh/local-bench-mac)**.
 
 ---
 
-If you're running models locally, working on inference optimization, or you get different numbers on different Apple Silicon — I'd like to hear about it. Connect with me on [LinkedIn](https://www.linkedin.com/in/shalabh-singh/).
+If you're running models locally, working on inference, or getting different numbers on other Apple Silicon, I'd like to hear about it. Reach me on [X](https://x.com/shalabh__singh) or [LinkedIn](https://www.linkedin.com/in/shalabh-singh/).
